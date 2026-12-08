@@ -1,0 +1,195 @@
+name: Human Review Gate
+
+# An organization ruleset ("Require workflows to pass before merging") runs
+# this workflow on pull requests in the target repositories. Linear ENG-10212.
+#
+# The ruleset runs the workflow in the TARGET repository. The workflow checks
+# out no code, so all logic stays inline in the step below. The test in
+# tests/human-review-gate/ extracts the step script from this file.
+#
+# Ruleset workflows run only on pull_request, pull_request_target and
+# merge_group, with the default activity types (opened, synchronize,
+# reopened, checks_requested). GitHub ignores all event filters. A review does
+# not start a new run, so a reviewer must re-run the job after the approval.
+# https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#supported-event-triggers
+#
+# Rules:
+# 1. The org custom property "human-review-gate" on the repository sets the
+#    level. Only org owners can set it. Values:
+#    - write: count an approval only from a reviewer with write or admin
+#      permission on the repository.
+#    - any-human: count every approval that passes rule 3.
+#    - off: pass at once.
+#    - A missing value, an unknown value or a failed read fails the gate. The
+#      gate never uses a weaker level as a default.
+# 2. Only pull requests by claude[bot] are gated. Other authors pass.
+# 3. A gated pull request needs 2 approvals on the head commit. An approval
+#    counts only if the reviewer account type is "User", the reviewer is not
+#    the author, the review is the latest decisive review (APPROVED,
+#    CHANGES_REQUESTED or DISMISSED) of that reviewer, and its commit_id is the
+#    head commit.
+#
+# The level check comes before the author check. Thus a repository that the
+# ruleset targets by mistake, with no level, fails at once and is visible.
+#
+# Token permissions (GITHUB_TOKEN, an installation access token):
+# - GET /repos/{owner}/{repo}/pulls/{pull_number}: "Pull requests" read (or
+#   "Contents" read).
+# - GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews: "Pull requests"
+#   read.
+# - GET /repos/{owner}/{repo}/properties/values: "Metadata" read.
+# - GET /repos/{owner}/{repo}/collaborators/{username}/permission: "Metadata"
+#   read.
+# https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps
+# The workflow "permissions" key has no "metadata" scope. Not verified in the
+# docs: that GITHUB_TOKEN always gets "Metadata" read. If it does not, the
+# property read fails and the gate fails closed.
+#
+# Security: the workflow uses no secrets and runs no code from the pull
+# request. All values go to the script through env, never through ${{ }} in
+# the script.
+
+on:
+  pull_request:
+  merge_group:
+
+permissions: {}
+
+# Ensure scripts are run with pipefail. See:
+# https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#exit-codes-and-error-action-preference
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    name: Human Review Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Require human approvals on bot pull requests
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LEVEL_PROPERTY: human-review-gate
+          GATED_AUTHOR: claude[bot]
+          REQUIRED_APPROVALS: "2"
+        run: |
+          set -euo pipefail
+
+          # The merge queue runs after the gate passed on the pull request.
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            echo "The merge_group event is not gated. Pass."
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "::error::The gate supports only pull_request and merge_group, not $GITHUB_EVENT_NAME."
+            exit 1
+          fi
+          if [ -z "$PR_NUMBER" ]; then
+            echo "::error::The event has no pull request number."
+            exit 1
+          fi
+
+          # 1. Read the level from the custom property. Fail closed.
+          fix_level="An org owner must set the \"$LEVEL_PROPERTY\" custom property of $REPO to write, any-human or off."
+          if ! props=$(gh api "repos/$REPO/properties/values"); then
+            echo "::error::The gate cannot read the custom properties of $REPO. $fix_level Then re-run this job."
+            exit 1
+          fi
+          if ! level=$(jq -r --arg name "$LEVEL_PROPERTY" '
+                map(select(.property_name == $name))
+                | if length == 0 then ""
+                  else .[0].value
+                       | if . == null then ""
+                         elif type == "string" then .
+                         else "non-string value " + tojson
+                         end
+                  end' <<<"$props"); then
+            echo "::error::The custom properties of $REPO are not in the expected format. $fix_level"
+            exit 1
+          fi
+          case "$level" in
+            write|any-human)
+              echo "Level from the \"$LEVEL_PROPERTY\" property: $level."
+              ;;
+            off)
+              echo "Level from the \"$LEVEL_PROPERTY\" property: off. Pass."
+              exit 0
+              ;;
+            "")
+              echo "::error::$REPO has no value for the \"$LEVEL_PROPERTY\" custom property. $fix_level Then re-run this job."
+              exit 1
+              ;;
+            *)
+              echo "::error::$REPO has the unknown value \"$level\" for the \"$LEVEL_PROPERTY\" custom property. $fix_level Then re-run this job."
+              exit 1
+              ;;
+          esac
+
+          # 2. Gate only the bot author. Read the live pull request.
+          pr=$(gh api "repos/$REPO/pulls/$PR_NUMBER")
+          author=$(jq -r '.user.login' <<<"$pr")
+          head_sha=$(jq -r '.head.sha' <<<"$pr")
+          if [ "$author" != "$GATED_AUTHOR" ]; then
+            echo "Author $author is not gated. Pass."
+            exit 0
+          fi
+          if [ -n "$EVENT_HEAD_SHA" ] && [ "$EVENT_HEAD_SHA" != "$head_sha" ]; then
+            echo "::error::This run is for $EVENT_HEAD_SHA, but the head of the pull request is now $head_sha. Re-run the gate run of the newest commit."
+            exit 1
+          fi
+
+          # 3. Find the latest decisive review of each human reviewer. Keep
+          # the approvals on the head commit.
+          reviews=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews?per_page=100")
+          approvers=()
+          while IFS= read -r login; do
+            if [ -n "$login" ]; then approvers+=("$login"); fi
+          done < <(jq -rs --arg sha "$head_sha" --arg author "$author" '
+            add // []
+            | map(select(.user != null and .user.type == "User"
+                         and .user.login != $author
+                         and (.state == "APPROVED" or .state == "CHANGES_REQUESTED"
+                              or .state == "DISMISSED")))
+            | group_by(.user.id)
+            | map(sort_by([.submitted_at, .id]) | last)
+            | map(select(.state == "APPROVED" and .commit_id == $sha))
+            | .[].user.login' <<<"$reviews")
+
+          # 4. Count the approvals for the level.
+          count=0
+          for login in "${approvers[@]}"; do
+            if [ "$level" = any-human ]; then
+              count=$((count + 1))
+              echo "Counted the approval from $login."
+              continue
+            fi
+            if perm_json=$(gh api "repos/$REPO/collaborators/$login/permission"); then
+              perm=$(jq -r '.permission // "none"' <<<"$perm_json")
+            else
+              perm="unknown, the permission read failed"
+            fi
+            if [ "$perm" = admin ] || [ "$perm" = write ]; then
+              count=$((count + 1))
+              echo "Counted the approval from $login ($perm)."
+            else
+              echo "Ignored the approval from $login ($perm): no write access."
+            fi
+          done
+
+          echo "Human approvals on $head_sha: $count of $REQUIRED_APPROVALS (level $level)."
+          if [ "$count" -lt "$REQUIRED_APPROVALS" ]; then
+            if [ "$level" = write ]; then
+              who="people with write access"
+            else
+              who="human reviewers"
+            fi
+            echo "::error::A pull request by $author needs $REQUIRED_APPROVALS approvals on the head commit from $who. A review does not re-run this check. After the approvals, re-run this job."
+            exit 1
+          fi
