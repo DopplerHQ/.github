@@ -1,0 +1,5 @@
+[
+  {"id": 1, "user": {"login": "alice", "id": 101, "type": "User"}, "state": "APPROVED", "commit_id": "1111111111111111111111111111111111111111", "submitted_at": "2026-12-01T10:00:00Z"},
+  {"id": 2, "user": {"login": "bob", "id": 102, "type": "User"}, "state": "APPROVED", "commit_id": "1111111111111111111111111111111111111111", "submitted_at": "2026-12-01T11:00:00Z"},
+  {"id": 3, "user": {"login": "alice", "id": 101, "type": "User"}, "state": "COMMENTED", "commit_id": "1111111111111111111111111111111111111111", "submitted_at": "2026-12-01T12:00:00Z"}
+]
